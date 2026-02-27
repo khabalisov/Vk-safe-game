@@ -172,7 +172,7 @@ def handle_comment(text, user_id, comment_id):
                              f"❌ Неверный код. Осталось попыток: {attempts_left}")
 
 
-@app.route('/', methods=['POST'])
+@app.route('/api/webhooks/', methods=['POST'])
 def webhook():
     data = request.get_json()
 
@@ -201,4 +201,5 @@ def webhook():
 if __name__ == '__main__':
     # Для BotHost нужно использовать переменные окружения
     port = int(os.environ.get('PORT', 5000))
+
     app.run(host='0.0.0.0', port=port)
