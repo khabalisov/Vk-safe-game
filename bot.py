@@ -1,194 +1,367 @@
 import vk_api
-import random
+from vk_api.longpoll import VkLongPoll, VkEventType
+from vk_api.utils import get_random_id
+import sqlite3
+import datetime
+import threading
+import time
 import re
-import json
-import os
-from database import GameDB
-from config import TOKEN, GROUP_ID, POST_ID, SECRET_CODE, CONFIRMATION_TOKEN, ADMIN_ID
-from flask import Flask, request, jsonify
 
-app = Flask(__name__)
+# Конфигурация
+TOKEN = "vk1.a.0euN8jV1vl33Ez4XURp9fO1HbXcn1LUmKbu03e2WqRf9LwWB-m3Qfn9jsink_KK4vRqoFgq0oS5e-AYteFGt7Kh9dn5DZ9u-T13fo6con8LT_G-HSkB6V-ErmLlaT0z5YD8n9H0V5f5sJCqYfYTqx8f66OoXTYGZFVefIDPB8yLa-fdPK4eoK6w9hmWfmxLQXTV3Rt8LVYg-0t76fSjVaA"
+GROUP_ID = "195388835"
+POST_ID = "18488"  # ID поста, под которым идет игра
+SECRET_CODE = "3461695"  # Загаданный код (7 цифр)
 
-# Инициализация VK
+# Инициализация бота
 vk_session = vk_api.VkApi(token=TOKEN)
 vk = vk_session.get_api()
-db = GameDB()
+longpoll = VkLongPoll(vk_session)
 
-def send_message(user_id, message):
-    """Отправка сообщения пользователю"""
+# База данных
+def init_db():
+    conn = sqlite3.connect('game.db')
+    c = conn.cursor()
+    c.execute('''CREATE TABLE IF NOT EXISTS users
+                 (user_id INTEGER PRIMARY KEY,
+                  attempts INTEGER DEFAULT 0,
+                  total_attempts INTEGER DEFAULT 0,
+                  last_attempt_date TEXT,
+                  is_subscriber INTEGER DEFAULT 0,
+                  guessed_numbers TEXT DEFAULT '',
+                  last_hint_use TEXT,
+                  hint_attempts_count INTEGER DEFAULT 0,
+                  likes_count INTEGER DEFAULT 0)''')
+    conn.commit()
+    conn.close()
+
+init_db()
+
+# Функции для работы с БД
+def get_user_data(user_id):
+    conn = sqlite3.connect('game.db')
+    c = conn.cursor()
+    c.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
+    data = c.fetchone()
+    conn.close()
+    return data
+
+def update_user_data(user_id, **kwargs):
+    conn = sqlite3.connect('game.db')
+    c = conn.cursor()
+    
+    # Проверяем существует ли пользователь
+    c.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
+    if c.fetchone() is None:
+        c.execute("INSERT INTO users (user_id) VALUES (?)", (user_id,))
+    
+    for key, value in kwargs.items():
+        c.execute(f"UPDATE users SET {key} = ? WHERE user_id = ?", (value, user_id))
+    
+    conn.commit()
+    conn.close()
+
+def reset_daily_attempts():
+    while True:
+        now = datetime.datetime.now()
+        tomorrow = now.replace(hour=0, minute=0, second=1) + datetime.timedelta(days=1)
+        sleep_seconds = (tomorrow - now).seconds
+        time.sleep(sleep_seconds)
+        
+        conn = sqlite3.connect('game.db')
+        c = conn.cursor()
+        c.execute("UPDATE users SET attempts = 0, guessed_numbers = ''")
+        conn.commit()
+        conn.close()
+        
+        # Пост в группу о сбросе попыток
+        try:
+            vk.wall.createComment(
+                owner_id=f"-{GROUP_ID}",
+                post_id=POST_ID,
+                message="🔄 Попытки всех игроков сброшены! Новый день - новые попытки! Удачи! 🍀"
+            )
+        except:
+            pass
+
+# Запуск сброса попыток в отдельном потоке
+threading.Thread(target=reset_daily_attempts, daemon=True).start()
+
+def check_subscription(user_id):
+    try:
+        members = vk.groups.isMember(group_id=GROUP_ID, user_id=user_id)
+        return members == 1
+    except:
+        return False
+
+def check_like_on_post(user_id):
+    """Проверяет, поставил ли пользователь лайк на пост с игрой"""
+    try:
+        likes = vk.likes.getList(
+            type='post', 
+            owner_id=f"-{GROUP_ID}", 
+            item_id=POST_ID,
+            filter='likes'
+        )
+        return user_id in likes['items']
+    except:
+        return False
+
+def get_daily_attempts(user_id):
+    """Рассчитывает доступные попытки для пользователя"""
+    base_attempts = 3
+    subscriber_bonus = 7 if check_subscription(user_id) else 0
+    like_bonus = 5 if check_like_on_post(user_id) else 0
+    
+    return base_attempts + subscriber_bonus + like_bonus
+
+def post_comment(message):
+    """Публикует комментарий от имени группы"""
+    try:
+        vk.wall.createComment(
+            owner_id=f"-{GROUP_ID}",
+            post_id=POST_ID,
+            message=message,
+            from_group=1
+        )
+    except Exception as e:
+        print(f"Ошибка при публикации комментария: {e}")
+
+def send_private_message(user_id, message):
+    """Отправляет личное сообщение пользователю"""
     try:
         vk.messages.send(
             user_id=user_id,
-            message=message,
-            random_id=random.randint(1, 2**31)
+            random_id=get_random_id(),
+            message=message
         )
     except Exception as e:
-        print(f"Ошибка отправки сообщения: {e}")
+        print(f"Ошибка при отправке личного сообщения: {e}")
 
-def reply_to_comment(comment_id, user_id, message):
-    """Ответ на комментарий"""
-    try:
-        vk.wall.createComment(
-            owner_id='-' + GROUP_ID,
-            post_id=POST_ID,
-            from_group=1,
-            reply_to_comment=comment_id,
-            message=message[:1000]  # Обрезаем если слишком длинное
-        )
-    except Exception as e:
-        print(f"Ошибка ответа на комментарий: {e}")
+# Функция для создания поста с игрой
+def create_game_post():
+    post_text = """
+🔐 ИГРА "ОТГАДАЙ КОД ОТ СЕЙФА" 🔐
 
-def check_subscriber(user_id):
-    """Проверка подписки"""
-    try:
-        members = vk.groups.isMember(group_id=GROUP_ID, user_id=user_id)
-        return bool(members)
-    except:
-        return False
+Я загадал код из 7 цифр. Сможете отгадать?
 
-def check_like(user_id):
-    """Проверка лайка"""
-    try:
-        likes = vk.likes.isLiked(
-            user_id=user_id,
-            type='post',
-            owner_id='-' + GROUP_ID,
-            item_id=POST_ID
-        )
-        return bool(likes['liked'])
-    except:
-        return False
+Правила игры:
+• Пишите свои варианты в комментарии к этому посту
+• У вас есть 3 попытки в день
+• Подписчики группы получают +7 попыток
+• Поставьте лайк этому посту и получите +5 попыток
+• Попытки обновляются каждый день
 
-def check_repost(user_id):
-    """Проверка репоста"""
-    try:
-        reposts = vk.wall.getReposts(
-            owner_id='-' + GROUP_ID,
-            post_id=POST_ID,
-            count=1000
-        )
-        for item in reposts['items']:
-            if item['from_id'] == user_id:
-                return True
-        return False
-    except:
-        return False
+Как играть:
+• Пишите 7 цифр в комментарий - это ваша попытка
+• Напишите "!попытки" в комментарий - узнаете свои попытки
+• После 50 попыток доступна команда "!шанс XXXXXXX" - подсказка
 
-def calculate_attempts(user_id):
-    """Расчет доступных попыток"""
-    user = db.get_user(user_id)
-    base_attempts = 3  # базовые попытки
+Удачи! 🍀
+    """
     
-    is_sub = check_subscriber(user_id)
-    if is_sub:
-        base_attempts += 7
-        db.update_subscriber(user_id, 1)
-    
-    if check_like(user_id):
-        base_attempts += 5
-        db.update_check(user_id, 'like')
-    
-    if check_repost(user_id):
-        base_attempts += 15
-        db.update_check(user_id, 'repost')
-    
-    return base_attempts
+    vk.wall.post(
+        owner_id=f"-{GROUP_ID}",
+        from_group=1,
+        message=post_text
+    )
 
-def handle_comment(text, user_id, comment_id):
-    """Обработка комментария"""
-    text = text.lower().strip()
-    user = db.get_user(user_id)
-    max_attempts = calculate_attempts(user_id)
+# Функция для проверки комментариев
+def process_comment(user_id, text):
+    text_lower = text.lower().strip()
     
-    # Проверка остатка попыток
-    if text == 'попытки':
-        attempts_left = max_attempts - user['attempts_today']
-        guessed = user['guessed_numbers'].strip(',')
-        if guessed:
-            msg = f"Осталось попыток: {attempts_left}\nПробовали: {guessed}"
+    # Проверяем команду "!попытки"
+    if text_lower == "!попытки":
+        user_data = get_user_data(user_id)
+        if user_data and user_data[5]:  # guessed_numbers
+            guessed = user_data[5].split(',')
+            attempts_list = ', '.join(guessed[-10:])  # Показываем последние 10 попыток
+            response = f"📊 Ваши последние попытки: {attempts_list}"
         else:
-            msg = f"Осталось попыток: {attempts_left}\nВы еще не пробовали угадать код"
+            response = "📊 У вас пока нет попыток"
         
-        reply_to_comment(comment_id, user_id, msg)
+        # Отвечаем в комментарии
+        post_comment(f"[id{user_id}|Пользователь], {response}")
         return
     
-    # Подсказка шанс
-    if text.startswith('шанс') and user['total_attempts'] >= 50 * (user['hints_used'] + 1):
-        match = re.search(r'шанс\s+(\d+)', text)
-        if match:
-            guess = match.group(1)
-            if len(guess) == 7 and guess.isdigit():
-                if int(guess) > int(SECRET_CODE):
-                    hint = "🔻 Загаданный код МЕНЬШЕ"
-                elif int(guess) < int(SECRET_CODE):
-                    hint = "🔺 Загаданный код БОЛЬШЕ"
-                else:
-                    hint = "🎯 Это и есть код! Напиши его как отгадку"
-                
-                db.add_hint(user_id)
-                reply_to_comment(comment_id, user_id, hint)
-            else:
-                reply_to_comment(comment_id, user_id, "❌ Нужно написать 7 цифр после слова шанс. Например: шанс 1234567")
-        return
-    
-    # Попытка угадать код
-    if len(text) == 7 and text.isdigit():
-        if user['attempts_today'] >= max_attempts:
-            reply_to_comment(comment_id, user_id, 
-                "❌ У тебя закончились попытки на сегодня!\n"
-                "Завтра будут новые. А пока можешь:\n"
-                "👍 Поставить лайк (+5 попыток)\n"
-                "📢 Сделать репост (+15 попыток)\n"
-                "👥 Подписаться (+7 попыток)")
+    # Проверяем команду "!шанс"
+    if text_lower.startswith("!шанс"):
+        user_data = get_user_data(user_id)
+        if not user_data:
+            post_comment(f"[id{user_id}|Пользователь], сначала начните игру - отправьте свой вариант кода из 7 цифр")
             return
         
-        db.add_attempt(user_id, text)
+        total_attempts = user_data[2]  # total_attempts
+        hint_attempts = user_data[7] if len(user_data) > 7 else 0
         
-        if text == SECRET_CODE:
-            reply_to_comment(comment_id, user_id, 
-                "🎉🎉🎉 ПОБЕДА! Ты отгадал код от сейфа!\n"
-                "Напиши в сообщения группы для получения приза!")
-            
-            # Отправляем уведомление админу в ЛС
-            try:
-                vk.messages.send(
-                    user_id=ADMIN_ID,
-                    message=f"Пользователь vk.com/id{user_id} отгадал код!",
-                    random_id=random.randint(1, 2**31)
-                )
-            except:
-                pass
+        if total_attempts >= 50 and hint_attempts < 1:
+            # Можно использовать подсказку
+            parts = text.split()
+            if len(parts) > 1 and parts[1].isdigit() and len(parts[1]) == 7:
+                guess = parts[1]
+                if guess == SECRET_CODE:
+                    response = f"[id{user_id}|Пользователь], 🎉 Поздравляю! Вы угадали код! 🎉"
+                    # Сброс прогресса
+                    update_user_data(user_id, guessed_numbers='', attempts=0, total_attempts=0, hint_attempts_count=0)
+                else:
+                    # Сравниваем цифры
+                    comparison = []
+                    for i in range(7):
+                        if int(guess[i]) > int(SECRET_CODE[i]):
+                            comparison.append("↓")
+                        elif int(guess[i]) < int(SECRET_CODE[i]):
+                            comparison.append("↑")
+                        else:
+                            comparison.append("✓")
+                    
+                    hint_text = f"[id{user_id}|Пользователь], подсказка (↓ - меньше, ↑ - больше, ✓ - совпадает):\n"
+                    hint_text += f"Ваш код: {guess}\n"
+                    hint_text += f"Совпадения: {''.join(comparison)}"
+                    
+                    # Обновляем использование подсказки
+                    update_user_data(
+                        user_id, 
+                        last_hint_use=datetime.datetime.now().isoformat(),
+                        hint_attempts_count=1
+                    )
+                    
+                    post_comment(hint_text)
+            else:
+                post_comment(f"[id{user_id}|Пользователь], используйте формат: !шанс XXXXXXX (7 цифр)")
         else:
-            attempts_left = max_attempts - user['attempts_today']
-            reply_to_comment(comment_id, user_id, 
-                f"❌ Неверный код. Осталось попыток: {attempts_left}")
-
-@app.route('/', methods=['POST'])
-def webhook():
-    data = request.get_json()
+            if total_attempts < 50:
+                remaining = 50 - total_attempts
+                response = f"[id{user_id}|Пользователь], подсказка станет доступна после 50 попыток. Вам осталось: {remaining}"
+            else:
+                response = f"[id{user_id}|Пользователь], вы уже использовали подсказку сегодня"
+            
+            post_comment(response)
+        return
     
-    # Проверка подтверждения сервера
-    if data.get('type') == 'confirmation':
-        return CONFIRMATION_TOKEN
-    
-    # Обработка новых комментариев
-    if data.get('type') == 'wall_reply_new':
-        comment = data['object']
+    # Проверяем, является ли сообщение кодом (7 цифр)
+    if text.isdigit() and len(text) == 7:
+        user_data = get_user_data(user_id)
         
-        # Проверяем что комментарий под нужным постом
-        if comment['post_id'] == int(POST_ID) and comment['owner_id'] == -int(GROUP_ID):
-            # Игнорируем свои комментарии
-            if comment['from_id'] > 0 and comment.get('from_group', 0) == 0:
-                user_id = comment['from_id']
-                comment_id = comment['id']
-                text = comment['text']
+        # Получаем доступные попытки
+        daily_attempts = get_daily_attempts(user_id)
+        
+        if user_data:
+            current_attempts = user_data[1]  # attempts
+            total_attempts = user_data[2]  # total_attempts
+            guessed = user_data[5] if user_data[5] else ""
+            
+            if current_attempts >= daily_attempts:
+                post_comment(f"[id{user_id}|Пользователь], у вас закончились попытки на сегодня! Максимум: {daily_attempts}")
+                return
+            
+            # Добавляем попытку
+            new_attempts = current_attempts + 1
+            new_total = total_attempts + 1
+            
+            # Сохраняем попытку
+            if guessed:
+                new_guessed = f"{guessed},{text}"
+            else:
+                new_guessed = text
+            
+            # Проверка кода
+            if text == SECRET_CODE:
+                response = f"[id{user_id}|Пользователь], 🎉 ПОЗДРАВЛЯЮ! Вы отгадали код от сейфа! 🎉"
+                # Сброс прогресса
+                update_user_data(
+                    user_id, 
+                    attempts=0, 
+                    total_attempts=0, 
+                    guessed_numbers='',
+                    hint_attempts_count=0
+                )
+            else:
+                remaining = daily_attempts - new_attempts
                 
-                # Обрабатываем комментарий
-                handle_comment(text, user_id, comment_id)
+                response = f"[id{user_id}|Пользователь], ❌ Неверный код. Осталось попыток: {remaining}"
+                
+                # Подсказка о возможности использовать "шанс"
+                if new_total >= 50 and (len(user_data) < 8 or user_data[7] == 0):
+                    response += "\n💡 Вы можете использовать подсказку! Напишите в комментарии '!шанс XXXXXXX'"
+                
+                update_user_data(
+                    user_id, 
+                    attempts=new_attempts, 
+                    total_attempts=new_total,
+                    guessed_numbers=new_guessed
+                )
+        else:
+            # Первая попытка
+            update_user_data(
+                user_id, 
+                attempts=1, 
+                total_attempts=1,
+                guessed_numbers=text,
+                is_subscriber=1 if check_subscription(user_id) else 0
+            )
+            response = f"[id{user_id}|Пользователь], ❌ Неверный код. Осталось попыток: {daily_attempts - 1}"
+        
+        post_comment(response)
+        return
     
-    return 'ok'
+    # Если сообщение не подходит ни под одну команду, но это не пустое сообщение
+    if text and not text.isspace():
+        # Не отвечаем на случайные сообщения, чтобы не спамить
+        pass
 
-if __name__ == '__main__':
-    # Для BotHost нужно использовать переменные окружения
-    port = int(os.environ.get('PORT', 5000))
-    app.run(host='0.0.0.0', port=port)
+# Функция для проверки новых комментариев
+def check_new_comments():
+    last_comment_id = 0
+    
+    while True:
+        try:
+            # Получаем комментарии к посту
+            comments = vk.wall.getComments(
+                owner_id=f"-{GROUP_ID}",
+                post_id=POST_ID,
+                count=10,
+                sort='asc'
+            )
+            
+            if comments['items']:
+                for comment in comments['items']:
+                    if comment['id'] > last_comment_id:
+                        # Пропускаем комментарии от группы
+                        if comment['from_id'] > 0:  # Положительный ID - пользователь
+                            user_id = comment['from_id']
+                            text = comment['text']
+                            process_comment(user_id, text)
+                        
+                        last_comment_id = comment['id']
+            
+            time.sleep(2)  # Проверяем каждые 2 секунды
+            
+        except Exception as e:
+            print(f"Ошибка при проверке комментариев: {e}")
+            time.sleep(10)
+
+# Функция для обработки лайков (Callback API)
+def handle_like(user_id):
+    """Обработчик лайков (нужно настроить Callback API в сообществе)"""
+    user_data = get_user_data(user_id)
+    
+    if user_data:
+        # Добавляем бонус за лайк (если еще не получал)
+        if not check_like_on_post(user_id):
+            current_attempts = user_data[1]
+            update_user_data(user_id, attempts=current_attempts + 5)
+            
+            post_comment(f"[id{user_id}|Пользователь], 👍 спасибо за лайк! Вы получили +5 попыток!")
+
+# Запуск бота
+if __name__ == "__main__":
+    print("Бот запущен. Ожидание комментариев...")
+    
+    # Создаем пост с игрой (если нужно)
+    # create_game_post()
+    
+    # Запускаем проверку комментариев
+    try:
+        check_new_comments()
+    except KeyboardInterrupt:
+        print("Бот остановлен")
